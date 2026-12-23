@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deteksi Wajah & Umur</title>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #f4f4f5; color: #18181b; }
+  h1 { font-size: 1.3rem; margin: 0 0 12px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  button, input, label { font-size: 0.95rem; }
+  button { padding: 8px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+  button:disabled { background: #a1a1aa; cursor: default; }
+  .wrap { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+  .stage { position: relative; background: #000; max-width: 100%; }
+  .stage video, .stage img { display: block; max-width: 640px; width: 100%; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  table { border-collapse: collapse; background: #fff; min-width: 300px; }
+  td, th { border: 1px solid #d4d4d8; padding: 6px 10px; text-align: left; }
+  th { background: #e4e4e7; }
+  #status { color: #52525b; }
+  small { color: #71717a; }
+</style>
+</head>
+<body>
+<h1>Deteksi Wajah: Ukuran Wajah, Mata, Alis &amp; Estimasi Umur</h1>
+<div class="bar">
+  <button id="btnCam" disabled>Nyalakan Kamera</button>
+  <label>atau upload foto: <input type="file" id="file" accept="image/*" disabled></label>
+  <label>Jarak pupil (mm): <input type="number" id="ipd" value="63" min="40" max="80" style="width:60px"></label>
+  <span id="status">Memuat model…</span>
+</div>
+<div class="wrap">
+  <div class="stage" id="stage"></div>
+  <div>
+    <table id="out"><tr><td>Belum ada wajah terdeteksi.</td></tr></table>
+    <p><small>Ukuran mm adalah estimasi: skalanya dihitung dari jarak pupil (rata-rata dewasa ±63 mm).<br>
+    Isi jarak pupil asli Anda agar hasilnya lebih akurat. Umur adalah perkiraan model (±5–8 tahun).</small></p>
+  </div>
+</div>
+
+<script>
+const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+const $ = id => document.getElementById(id);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const mid = pts => ({ x: pts.reduce((s, p) => s + p.x, 0) / pts.length, y: pts.reduce((s, p) => s + p.y, 0) / pts.length });
+const pathLen = pts => pts.slice(1).reduce((s, p, i) => s + dist(pts[i], p), 0);
+
+// Indeks titik mengikuti skema 68-landmark iBUG (0-16 rahang, 17-26 alis, 27-35 hidung, 36-47 mata, 48-67 mulut)
+function measure(p, ipdMm) {
+  const eyeR = mid(p.slice(36, 42)), eyeL = mid(p.slice(42, 48));
+  const ipdPx = dist(eyeR, eyeL);
+  const k = ipdMm / ipdPx; // mm per piksel
+  const eyeH = (a, b, c, d) => (dist(p[a], p[b]) + dist(p[c], p[d])) / 2;
+  const rows = [
+    ['Lebar wajah (rahang)', dist(p[0], p[16])],
+    ['Tinggi wajah (alis–dagu)', dist(mid([p[19], p[24]]), p[8])],
+    ['Jarak antar pupil', ipdPx],
+    ['Lebar mata kanan', dist(p[36], p[39])],
+    ['Tinggi mata kanan', eyeH(37, 41, 38, 40)],
+    ['Lebar mata kiri', dist(p[42], p[45])],
+    ['Tinggi mata kiri', eyeH(43, 47, 44, 46)],
+    ['Panjang alis kanan', pathLen(p.slice(17, 22))],
+    ['Panjang alis kiri', pathLen(p.slice(22, 27))],
+    ['Jarak antar alis', dist(p[21], p[22])],
+    ['Panjang hidung', dist(p[27], p[33])],
+    ['Lebar hidung', dist(p[31], p[35])],
+    ['Lebar mulut', dist(p[48], p[54])],
+    ['Tebal bibir', dist(p[51], p[57])],
+  ];
+  return rows.map(([name, px]) => [name, px, px * k]);
+}
+
+// self-check: dua mata berjarak 100px dengan IPD 63mm -> 1px = 0.63mm
+(() => {
+  const p = Array.from({ length: 68 }, () => ({ x: 0, y: 0 }));
+  for (let i = 42; i < 48; i++) p[i] = { x: 100, y: 0 };
+  p[16] = { x: 200, y: 0 };
+  const r = Object.fromEntries(measure(p, 63).map(([n, px, mm]) => [n, [px, mm]]));
+  console.assert(r['Jarak antar pupil'][0] === 100, 'IPD px');
+  console.assert(Math.abs(r['Lebar wajah (rahang)'][1] - 126) < 1e-9, 'skala mm');
+})();
+
+let canvas, source, camTimer;
+
+function setSource(el) {
+  clearInterval(camTimer);
+  const stage = $('stage');
+  stage.innerHTML = '';
+  stage.appendChild(el);
+  canvas = document.createElement('canvas');
+  stage.appendChild(canvas);
+  source = el;
+}
+
+async function detect() {
+  const w = source.videoWidth || source.naturalWidth, h = source.videoHeight || source.naturalHeight;
+  if (!w) return;
+  const res = await faceapi.detectSingleFace(source).withFaceLandmarks().withAgeAndGender();
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  if (!res) { $('out').innerHTML = '<tr><td>Wajah tidak terdeteksi.</td></tr>'; return; }
+
+  const pts = res.landmarks.positions;
+  ctx.fillStyle = '#22c55e';
+  pts.forEach(p => ctx.fillRect(p.x - 2, p.y - 2, 4, 4));
+  const b = res.detection.box;
+  ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.width, b.height);
+
+  const gender = res.gender === 'male' ? 'Laki-laki' : 'Perempuan';
+  const rows = measure(pts, +$('ipd').value || 63)
+    .map(([n, px, mm]) => `<tr><td>${n}</td><td>${px.toFixed(0)} px</td><td>${mm.toFixed(1)} mm</td></tr>`).join('');
+  $('out').innerHTML =
+    `<tr><th>Estimasi umur</th><th colspan="2">${Math.round(res.age)} tahun</th></tr>` +
+    `<tr><th>Gender</th><th colspan="2">${gender} (${(res.genderProbability * 100).toFixed(0)}%)</th></tr>` +
+    `<tr><th>Bagian</th><th>Piksel</th><th>Estimasi</th></tr>` + rows;
+}
+
+$('btnCam').onclick = async () => {
+  try {
+    const v = document.createElement('video');
+    v.autoplay = v.muted = v.playsInline = true;
+    v.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+    setSource(v);
+    await v.play();
+    camTimer = setInterval(detect, 300);
+  } catch (e) {
+    $('status').textContent = 'Kamera tidak bisa dibuka: ' + e.message;
+  }
+};
+
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => { setSource(img); detect(); };
+  img.src = URL.createObjectURL(f);
+};
+
+$('ipd').oninput = () => { if (source && !source.srcObject) detect(); };
+
+(async () => {
+  try {
+    await faceapi.tf.ready();
+    await Promise.all([
+      faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.ageGenderNet.loadFromUri(MODEL_URL),
+    ]);
+    $('status').textContent = 'Model siap.';
+    $('btnCam').disabled = $('file').disabled = false;
+  } catch (e) {
+    $('status').textContent = 'Gagal memuat model (cek koneksi internet): ' + e.message;
+  }
+})();
+</script>
+</body>
+</html>

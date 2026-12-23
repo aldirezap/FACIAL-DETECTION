@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+build/
+dist/
+hasil/
+# model besar (lbfmodel.yaml 54 MB) diunduh otomatis saat program dijalankan
+models/
